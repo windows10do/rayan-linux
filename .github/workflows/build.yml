@@ -4,54 +4,67 @@ name: Build Rayan Linux
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches:
+      - main
 
 permissions:
   contents: read
 
 jobs:
   build:
-    name: Compile x86 Linux
+    name: Build Rayan Linux x86
     runs-on: ubuntu-24.04
     timeout-minutes: 360
 
     steps:
-      - name: Install build tools
+      # =========================================
+      # 1. Install build dependencies
+      # =========================================
+      - name: Install dependencies
         run: |
           sudo apt-get update
+
           sudo apt-get install -y \
             build-essential \
+            gcc g++ make \
             git wget curl \
             cpio unzip rsync file \
             bc bison flex \
-            python3 \
-            perl \
-            patch \
-            make \
-            gcc g++ \
+            python3 python3-pip \
+            perl patch \
             libncurses-dev \
             libssl-dev \
             libelf-dev \
+            libtool \
+            pkg-config \
             grub-pc-bin \
             grub2-common \
+            e2fsprogs \
             util-linux \
-            e2fsprogs
+            xz-utils
 
+      # =========================================
+      # 2. Download Buildroot
+      # =========================================
       - name: Download Buildroot
         run: |
           git clone \
             --depth 1 \
-            --branch 2026.08 \
+            --branch 2025.02.1 \
             https://github.com/buildroot/buildroot.git \
             buildroot
 
-      - name: Configure x86 system
+      # =========================================
+      # 3. Create custom configuration
+      # =========================================
+      - name: Configure Rayan Linux
         working-directory: buildroot
         run: |
           make qemu_x86_defconfig
 
           mkdir -p board/rayan
 
+          # Create desktop startup configuration
           cat > board/rayan/post-build.sh <<'SCRIPT'
           #!/bin/sh
           set -eu
@@ -71,37 +84,72 @@ jobs:
 
           chmod +x board/rayan/post-build.sh
 
-          scripts/config --enable BR2_PACKAGE_XSERVER_XORG_SERVER
-          scripts/config --enable BR2_PACKAGE_XAPP_XINIT
-          scripts/config --enable BR2_PACKAGE_XTERM
-          scripts/config --enable BR2_PACKAGE_OPENBOX
+          # Linux kernel configuration fragment
+          cat > board/rayan/linux.fragment <<'KERNEL'
+          CONFIG_EXT4_FS=y
+          CONFIG_DEVTMPFS=y
+          CONFIG_DEVTMPFS_MOUNT=y
+          CONFIG_ATA=y
+          CONFIG_ATA_PIIX=y
+          CONFIG_BLK_DEV_SD=y
+          CONFIG_SCSI=y
+          KERNEL
 
-          scripts/config --enable BR2_TARGET_ROOTFS_EXT2
-          scripts/config --set-str BR2_TARGET_ROOTFS_EXT2_SIZE "128M"
+          # Configure Buildroot
+          cat >> .config <<'CONFIG'
 
-          scripts/config --set-str \
-            BR2_ROOTFS_POST_BUILD_SCRIPT \
-            "board/qemu/x86/post-build.sh board/rayan/post-build.sh"
+          # Rayan Linux desktop
+          BR2_PACKAGE_XSERVER_XORG_SERVER=y
+          BR2_PACKAGE_XAPP_XINIT=y
+          BR2_PACKAGE_XTERM=y
+          BR2_PACKAGE_OPENBOX=y
+
+          # Desktop filesystem
+          BR2_TARGET_ROOTFS_EXT2=y
+          BR2_TARGET_ROOTFS_EXT2_4=y
+          BR2_TARGET_ROOTFS_EXT2_SIZE="128M"
+
+          # Custom root filesystem files
+          BR2_ROOTFS_POST_BUILD_SCRIPT="board/rayan/post-build.sh"
+
+          # Kernel configuration fragment
+          BR2_LINUX_KERNEL_CONFIG_FRAGMENT_FILES="board/rayan/linux.fragment"
+
+          CONFIG
 
           make olddefconfig
 
-          echo "===== Selected desktop packages ====="
-          grep -E 'BR2_PACKAGE_(OPENBOX|XTERM|XAPP_XINIT|XSERVER_XORG_SERVER)=' .config || true
+          echo "===== Rayan Linux configuration ====="
 
-      - name: Compile Linux
+          grep -E \
+            'BR2_PACKAGE_(OPENBOX|XTERM|XAPP_XINIT|XSERVER_XORG_SERVER)=' \
+            .config || true
+
+      # =========================================
+      # 4. Compile everything
+      # =========================================
+      - name: Compile Rayan Linux
         working-directory: buildroot
         run: |
           make -j2
 
-      - name: Check build outputs
+      # =========================================
+      # 5. Verify build outputs
+      # =========================================
+      - name: Verify Buildroot outputs
         working-directory: buildroot
         run: |
+          set -eux
+
           ls -lh output/images/
 
           test -f output/images/bzImage
           test -f output/images/rootfs.ext2
 
-      - name: Create BIOS hard disk
+      # =========================================
+      # 6. Create bootable hard disk
+      # =========================================
+      - name: Create Rayan Linux HDD
         working-directory: buildroot
         run: |
           set -eux
@@ -110,10 +158,15 @@ jobs:
           ROOTFS="$PWD/output/images/rootfs.ext2"
           KERNEL="$PWD/output/images/bzImage"
 
-          # Create 512 MiB disk
+          MOUNT="$RUNNER_TEMP/rayan-root"
+          SOURCE="$RUNNER_TEMP/rayan-source"
+
+          mkdir -p "$MOUNT" "$SOURCE"
+
+          # Create 512 MiB hard disk
           truncate -s 512M "$IMAGE"
 
-          # Create an MBR partition table
+          # Create MBR partition table
           sudo sfdisk "$IMAGE" <<'PARTITIONS'
           label: dos
           unit: sectors
@@ -121,40 +174,44 @@ jobs:
           start=2048, size=1046528, type=83, bootable
           PARTITIONS
 
-          # Attach disk and expose its partition
+          # Attach virtual hard disk
           LOOP=$(sudo losetup --find --show --partscan "$IMAGE")
 
           cleanup() {
             sudo umount "$MOUNT" 2>/dev/null || true
+            sudo umount "$SOURCE" 2>/dev/null || true
             sudo losetup -d "$LOOP" 2>/dev/null || true
           }
-
-          MOUNT="$RUNNER_TEMP/rayan-root"
-          mkdir -p "$MOUNT"
 
           trap cleanup EXIT
 
           sudo udevadm settle
 
-          # Copy Buildroot filesystem into partition
-          sudo dd if="$ROOTFS" of="${LOOP}p1" \
-            bs=4M conv=fsync status=progress
+          # Format partition
+          sudo mkfs.ext4 -F "${LOOP}p1"
 
-          # Mount installed Linux filesystem
+          # Mount Buildroot filesystem
+          sudo mount -o loop,ro "$ROOTFS" "$SOURCE"
+
+          # Mount HDD partition
           sudo mount "${LOOP}p1" "$MOUNT"
+
+          # Copy complete Linux filesystem
+          sudo rsync -aHAX --numeric-ids \
+            "$SOURCE/" "$MOUNT/"
 
           # Install Linux kernel
           sudo mkdir -p "$MOUNT/boot"
           sudo cp "$KERNEL" "$MOUNT/boot/bzImage"
 
-          # Install GRUB for legacy BIOS
+          # Install GRUB BIOS bootloader
           sudo grub-install \
             --target=i386-pc \
             --boot-directory="$MOUNT/boot" \
             --recheck \
             "$LOOP"
 
-          # Create boot menu
+          # Create GRUB configuration
           sudo mkdir -p "$MOUNT/boot/grub"
 
           sudo tee "$MOUNT/boot/grub/grub.cfg" > /dev/null <<'GRUB'
@@ -163,23 +220,29 @@ jobs:
 
           menuentry "Rayan Linux" {
               set root=(hd0,msdos1)
-              linux /boot/bzImage root=/dev/sda1 rw rootwait console=tty0
+              linux /boot/bzImage root=/dev/sda1 rw rootwait
           }
           GRUB
 
           sudo sync
+
+          # Unmount and detach
           sudo umount "$MOUNT"
+          sudo umount "$SOURCE"
           sudo losetup -d "$LOOP"
 
           trap - EXIT
 
-          echo "===== Disk image created ====="
+          echo "===== HDD image created ====="
           ls -lh "$IMAGE"
 
-      - name: Upload Linux disk image
+      # =========================================
+      # 7. Upload final image
+      # =========================================
+      - name: Upload Rayan Linux HDD
         uses: actions/upload-artifact@v4
         with:
-          name: rayan-linux-x86
+          name: Rayan-Linux-x86-HDD
           path: buildroot/rayan-linux.img
           if-no-files-found: error
           compression-level: 0
