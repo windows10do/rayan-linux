@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       build_run_id:
-        description: "Existing successful build workflow run ID"
+        description: "Existing successful build run ID"
         required: true
         type: string
 
@@ -26,21 +26,14 @@ permissions:
 
 jobs:
   release:
-    name: Publish Rayan Linux Release
+    name: Publish Rayan Linux Pre-release
     runs-on: ubuntu-24.04
     timeout-minutes: 20
 
     steps:
-      # =========================================
-      # 1. Checkout repository
-      # =========================================
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
       # =========================================
-      # 2. Install tools
+      # 1. Install tools
       # =========================================
       - name: Install tools
         run: |
@@ -48,89 +41,28 @@ jobs:
           sudo apt-get install -y unzip jq
 
       # =========================================
-      # 3. Create missing custom source files
+      # 2. Verify original build
       # =========================================
-      - name: Ensure Rayan Linux sources exist
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          mkdir -p source/rayan
-
-          if [ ! -f source/rayan/Makefile ]; then
-            cat > source/rayan/Makefile <<'EOF'
-          BUILDROOT ?= ../../buildroot
-
-          .PHONY: all build configure clean
-
-          all: build
-
-          configure:
-          	$(MAKE) -C $(BUILDROOT) qemu_x86_defconfig
-
-          build:
-          	$(MAKE) -C $(BUILDROOT) -j2
-
-          clean:
-          	$(MAKE) -C $(BUILDROOT) clean
-          EOF
-          fi
-
-          if [ ! -f source/rayan/post-build.sh ]; then
-            cat > source/rayan/post-build.sh <<'EOF'
-          #!/bin/sh
-          set -eu
-
-          TARGET_DIR="$1"
-
-          mkdir -p "$TARGET_DIR/root"
-
-          cat > "$TARGET_DIR/root/.xinitrc" <<'XINIT'
-          #!/bin/sh
-          xterm &
-          exec openbox-session
-          XINIT
-
-          chmod +x "$TARGET_DIR/root/.xinitrc"
-          EOF
-          fi
-
-          if [ ! -f source/rayan/linux.fragment ]; then
-            cat > source/rayan/linux.fragment <<'EOF'
-          CONFIG_EXT4_FS=y
-          CONFIG_DEVTMPFS=y
-          CONFIG_DEVTMPFS_MOUNT=y
-          CONFIG_ATA=y
-          CONFIG_ATA_PIIX=y
-          CONFIG_BLK_DEV_SD=y
-          CONFIG_SCSI=y
-          EOF
-          fi
-
-          chmod +x source/rayan/post-build.sh
-
-      # =========================================
-      # 4. Commit missing source files
-      # =========================================
-      - name: Commit custom sources
+      - name: Verify build run
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          BUILD_RUN_ID: ${{ inputs.build_run_id }}
         run: |
           set -euo pipefail
 
-          git config user.name "github-actions[bot]"
-          git config user.email \
-            "41898282+github-actions[bot]@users.noreply.github.com"
-
-          git add source/rayan/
-
-          if ! git diff --cached --quiet; then
-            git commit -m "Add Rayan Linux custom source files"
-            git push origin "HEAD:${GITHUB_REF_NAME}"
-          fi
+          gh api \
+            "repos/$GH_REPO/actions/runs/$BUILD_RUN_ID" \
+            --jq '
+              if .status == "completed"
+                 and .conclusion == "success"
+              then "Build verified"
+              else error("Build is not successful")
+              end
+            '
 
       # =========================================
-      # 5. Find existing build artifacts
+      # 3. Find matching artifacts
       # =========================================
       - name: Find Rayan Linux artifacts
         env:
@@ -157,14 +89,15 @@ jobs:
             ' > artifacts.txt
 
           if [ ! -s artifacts.txt ]; then
-            echo "No matching Rayan Linux artifacts found."
+            echo "ERROR: No Rayan Linux artifacts found."
             exit 1
           fi
 
+          echo "Matching artifacts:"
           cat artifacts.txt
 
       # =========================================
-      # 6. Download artifacts
+      # 4. Download artifacts
       # =========================================
       - name: Download existing artifacts
         env:
@@ -174,7 +107,7 @@ jobs:
           set -euo pipefail
 
           while IFS=$'\t' read -r ID NAME; do
-            echo "Downloading $NAME"
+            echo "Downloading: $NAME"
 
             gh api \
               "repos/$GH_REPO/actions/artifacts/$ID/zip" \
@@ -189,9 +122,9 @@ jobs:
           done < artifacts.txt
 
       # =========================================
-      # 7. Extract disk images
+      # 5. Prepare release assets
       # =========================================
-      - name: Prepare release assets
+      - name: Extract disk images
         run: |
           set -euo pipefail
 
@@ -205,6 +138,12 @@ jobs:
               img|iso|qcow2|raw|vhd|vhdx)
                 NAME=$(basename "$FILE")
 
+                if [ -e "release-assets/$NAME" ]; then
+                  NAME="${COUNT}-$NAME"
+                fi
+
+                echo "Adding: $NAME"
+
                 cp "$FILE" "release-assets/$NAME"
 
                 COUNT=$((COUNT + 1))
@@ -214,24 +153,31 @@ jobs:
           done < <(find downloads -type f -print0)
 
           if [ "$COUNT" -eq 0 ]; then
-            echo "No disk images found."
+            echo "ERROR: No disk images found."
             exit 1
           fi
+
+          echo "Found $COUNT disk images."
 
           ls -lh release-assets/
 
       # =========================================
-      # 8. Generate release notes
+      # 6. Generate release notes
       # =========================================
       - name: Generate release notes
         env:
           GH_REPO: ${{ github.repository }}
           BUILD_RUN_ID: ${{ inputs.build_run_id }}
+          RELEASE_NAME: ${{ inputs.release_name }}
         run: |
-          cat > RELEASE_NOTES.md <<EOF
-          # Rayan Linux
+          set -euo pipefail
 
-          Official Rayan Linux release.
+          cat > RELEASE_NOTES.md <<EOF
+          # $RELEASE_NAME
+
+          Official Rayan Linux pre-release.
+
+          This version is not fully tested.
 
           ## Downloads
 
@@ -240,20 +186,20 @@ jobs:
           - Source code (zip)
           - Source code (tar.gz)
 
-          ### Bootable images
+          ### Bootable disk images
 
           EOF
 
           for FILE in release-assets/*; do
-            echo "- \`$(basename "$FILE")\`" \
-              >> RELEASE_NOTES.md
+            NAME=$(basename "$FILE")
+            echo "- \`$NAME\`" >> RELEASE_NOTES.md
           done
 
           cat >> RELEASE_NOTES.md <<EOF
 
-          ## Source files
+          ## Custom source files
 
-          Custom Rayan Linux source:
+          Available in the repository:
 
           - source/rayan/Makefile
           - source/rayan/post-build.sh
@@ -268,37 +214,26 @@ jobs:
           ## Original build
 
           https://github.com/$GH_REPO/actions/runs/$BUILD_RUN_ID
+
+          ## Testing status
+
+          This is a pre-release.
+          Bugs and compatibility issues may exist.
           EOF
 
       # =========================================
-      # 9. Create release tag
+      # 7. Publish GitHub Pre-release
       # =========================================
-      - name: Create release tag
-        env:
-          TAG: ${{ inputs.tag }}
-        run: |
-          set -euo pipefail
-
-          if git ls-remote --exit-code --tags origin "refs/tags/$TAG"; then
-            echo "Release tag already exists: $TAG"
-            exit 1
-          fi
-
-          git tag -a "$TAG" -m "${{ inputs.release_name }}"
-          git push origin "$TAG"
-
-      # =========================================
-      # 10. Publish release
-      # =========================================
-      - name: Publish GitHub Release
+      - name: Publish GitHub Pre-release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.tag }}
+          target_commitish: main
           name: ${{ inputs.release_name }}
           body_path: RELEASE_NOTES.md
           files: release-assets/*
           draft: false
-          prerelease: false
+          prerelease: true
           fail_on_unmatched_files: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
