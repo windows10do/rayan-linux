@@ -11,13 +11,13 @@ on:
       tag:
         description: "Release tag"
         required: true
-        default: "v1.0"
+        default: "v1.0-beta1"
         type: string
 
       release_name:
         description: "Release name"
         required: true
-        default: "Rayan Linux 1.0"
+        default: "Rayan Linux 1.0 Beta 1"
         type: string
 
 permissions:
@@ -51,18 +51,150 @@ jobs:
         run: |
           set -euo pipefail
 
+          if ! [[ "$BUILD_RUN_ID" =~ ^[0-9]+$ ]]; then
+            echo "::error::Invalid build run ID."
+            exit 1
+          fi
+
           gh api \
             "repos/$GH_REPO/actions/runs/$BUILD_RUN_ID" \
-            --jq '
-              if .status == "completed"
-                 and .conclusion == "success"
-              then "Build verified"
-              else error("Build is not successful")
-              end
-            '
+            > run.json
+
+          jq -e '
+            .status == "completed" and
+            .conclusion == "success"
+          ' run.json > /dev/null
+
+          echo "Build verified."
 
       # =========================================
-      # 3. Find matching artifacts
+      # 3. Create missing repository source files
+      # =========================================
+      - name: Create Rayan Linux source files
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p source-files
+
+          # -------------------------------------
+          # Makefile
+          # -------------------------------------
+          cat > source-files/Makefile <<'EOF'
+          BUILDROOT ?= ../../buildroot
+
+          .PHONY: all configure build clean menuconfig
+
+          all: build
+
+          configure:
+          	$(MAKE) -C $(BUILDROOT) qemu_x86_defconfig
+
+          build:
+          	$(MAKE) -C $(BUILDROOT) -j2
+
+          menuconfig:
+          	$(MAKE) -C $(BUILDROOT) menuconfig
+
+          clean:
+          	$(MAKE) -C $(BUILDROOT) clean
+          EOF
+
+          # -------------------------------------
+          # Post-build script
+          # -------------------------------------
+          cat > source-files/post-build.sh <<'EOF'
+          #!/bin/sh
+          set -eu
+
+          TARGET_DIR="$1"
+
+          mkdir -p "$TARGET_DIR/root"
+
+          cat > "$TARGET_DIR/root/.xinitrc" <<'XINIT'
+          #!/bin/sh
+          xterm &
+          exec openbox-session
+          XINIT
+
+          chmod +x "$TARGET_DIR/root/.xinitrc"
+          EOF
+
+          # -------------------------------------
+          # Linux kernel fragment
+          # -------------------------------------
+          cat > source-files/linux.fragment <<'EOF'
+          CONFIG_EXT4_FS=y
+          CONFIG_DEVTMPFS=y
+          CONFIG_DEVTMPFS_MOUNT=y
+          CONFIG_ATA=y
+          CONFIG_ATA_PIIX=y
+          CONFIG_BLK_DEV_SD=y
+          CONFIG_SCSI=y
+          EOF
+
+          # -------------------------------------
+          # Create files through GitHub API
+          # -------------------------------------
+          create_if_missing() {
+            local LOCAL_FILE="$1"
+            local REPO_PATH="$2"
+            local RESPONSE
+
+            echo "Checking $REPO_PATH"
+
+            if RESPONSE=$(gh api \
+              "repos/$GH_REPO/contents/$REPO_PATH?ref=main" \
+              2>&1); then
+
+              echo "Already exists: $REPO_PATH"
+              return 0
+            fi
+
+            if ! grep -qiE '404|Not Found' <<< "$RESPONSE"; then
+              echo "::error::Unable to check $REPO_PATH"
+              echo "$RESPONSE"
+              return 1
+            fi
+
+            echo "Creating $REPO_PATH"
+
+            local CONTENT
+            CONTENT=$(base64 -w 0 "$LOCAL_FILE")
+
+            gh api \
+              --method PUT \
+              "repos/$GH_REPO/contents/$REPO_PATH" \
+              -f message="Add Rayan Linux source: $(basename "$REPO_PATH")" \
+              -f content="$CONTENT" \
+              -f branch=main
+
+            echo "Created: $REPO_PATH"
+          }
+
+          create_if_missing \
+            source-files/Makefile \
+            source/rayan/Makefile
+
+          create_if_missing \
+            source-files/post-build.sh \
+            source/rayan/post-build.sh
+
+          create_if_missing \
+            source-files/linux.fragment \
+            source/rayan/linux.fragment
+
+          echo "===== Repository source files ====="
+
+          gh api \
+            "repos/$GH_REPO/contents/source/rayan?ref=main" \
+            --jq '.[].path'
+
+      # =========================================
+      # 4. Find existing Rayan Linux artifacts
       # =========================================
       - name: Find Rayan Linux artifacts
         env:
@@ -74,9 +206,8 @@ jobs:
 
           mkdir -p downloads release-assets
 
-          gh api \
+          gh api --paginate \
             "repos/$GH_REPO/actions/runs/$BUILD_RUN_ID/artifacts" \
-            --paginate \
             --jq '
               .artifacts[]
               | select(.expired == false)
@@ -89,17 +220,17 @@ jobs:
             ' > artifacts.txt
 
           if [ ! -s artifacts.txt ]; then
-            echo "ERROR: No Rayan Linux artifacts found."
+            echo "::error::No Rayan Linux artifacts found."
+
             exit 1
           fi
 
-          echo "Matching artifacts:"
           cat artifacts.txt
 
       # =========================================
-      # 4. Download artifacts
+      # 5. Download existing artifacts
       # =========================================
-      - name: Download existing artifacts
+      - name: Download artifacts
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
@@ -107,7 +238,7 @@ jobs:
           set -euo pipefail
 
           while IFS=$'\t' read -r ID NAME; do
-            echo "Downloading: $NAME"
+            echo "Downloading $NAME"
 
             gh api \
               "repos/$GH_REPO/actions/artifacts/$ID/zip" \
@@ -122,47 +253,49 @@ jobs:
           done < artifacts.txt
 
       # =========================================
-      # 5. Prepare release assets
+      # 6. Extract disk images
       # =========================================
-      - name: Extract disk images
+      - name: Prepare release assets
         run: |
           set -euo pipefail
 
           COUNT=0
 
           while IFS= read -r -d '' FILE; do
+
             EXT="${FILE##*.}"
             EXT=$(echo "$EXT" | tr '[:upper:]' '[:lower:]')
 
             case "$EXT" in
               img|iso|qcow2|raw|vhd|vhdx)
-                NAME=$(basename "$FILE")
 
-                if [ -e "release-assets/$NAME" ]; then
+                NAME=$(basename "$FILE")
+                DEST="release-assets/$NAME"
+
+                if [ -e "$DEST" ]; then
                   NAME="${COUNT}-$NAME"
+                  DEST="release-assets/$NAME"
                 fi
 
-                echo "Adding: $NAME"
-
-                cp "$FILE" "release-assets/$NAME"
+                cp "$FILE" "$DEST"
 
                 COUNT=$((COUNT + 1))
+                echo "Added: $NAME"
                 ;;
+
             esac
 
           done < <(find downloads -type f -print0)
 
           if [ "$COUNT" -eq 0 ]; then
-            echo "ERROR: No disk images found."
+            echo "::error::No disk images found."
             exit 1
           fi
-
-          echo "Found $COUNT disk images."
 
           ls -lh release-assets/
 
       # =========================================
-      # 6. Generate release notes
+      # 7. Generate release notes
       # =========================================
       - name: Generate release notes
         env:
@@ -191,15 +324,13 @@ jobs:
           EOF
 
           for FILE in release-assets/*; do
-            NAME=$(basename "$FILE")
-            echo "- \`$NAME\`" >> RELEASE_NOTES.md
+            echo "- \`$(basename "$FILE")\`" \
+              >> RELEASE_NOTES.md
           done
 
           cat >> RELEASE_NOTES.md <<EOF
 
           ## Custom source files
-
-          Available in the repository:
 
           - source/rayan/Makefile
           - source/rayan/post-build.sh
@@ -222,7 +353,7 @@ jobs:
           EOF
 
       # =========================================
-      # 7. Publish GitHub Pre-release
+      # 8. Publish GitHub Pre-release
       # =========================================
       - name: Publish GitHub Pre-release
         uses: softprops/action-gh-release@v2
