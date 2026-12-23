@@ -1,0 +1,195 @@
+
+name: Rayan Linux - Part By Part Release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: write
+
+concurrency:
+  group: rayan-linux-part-by-part-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y jq
+
+      - name: Download artifacts from repository workflows
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p incoming
+          : > artifact-list.txt
+
+          gh api --paginate \
+            "repos/${GITHUB_REPOSITORY}/actions/artifacts?per_page=100" \
+            --jq '.artifacts[]
+              | select(.expired == false)
+              | [.id, .name, .workflow_run.id]
+              | @tsv' > artifact-list.txt
+
+          while IFS=$'\t' read -r artifact_id artifact_name run_id; do
+            [ -n "$artifact_id" ] || continue
+
+            destination="incoming/${artifact_id}"
+            mkdir -p "$destination"
+
+            echo "Downloading: $artifact_name (run $run_id)"
+
+            gh run download "$run_id" \
+              --repo "$GITHUB_REPOSITORY" \
+              --name "$artifact_name" \
+              --dir "$destination" || {
+                echo "Warning: could not download artifact $artifact_id"
+              }
+          done < artifact-list.txt
+
+      - name: Find and split Rayan Linux image
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p release-parts
+
+          mapfile -d '' images < <(
+            find incoming -type f \
+              -name 'rayan-linux.img' -print0
+          )
+
+          if [ "${#images[@]}" -eq 0 ]; then
+            echo "ERROR: rayan-linux.img was not found."
+            exit 1
+          fi
+
+          if [ "${#images[@]}" -gt 1 ]; then
+            echo "ERROR: Multiple rayan-linux.img files were found."
+            printf '%s\n' "${images[@]}"
+            exit 1
+          fi
+
+          IMAGE="${images[0]}"
+
+          echo "Found image: $IMAGE"
+          ls -lh "$IMAGE"
+
+          split \
+            --bytes=95M \
+            --numeric-suffixes=0 \
+            --suffix-length=3 \
+            "$IMAGE" \
+            release-parts/rayan-linux.img.part-
+
+          cat > release-parts/README.txt <<'EOF'
+          Rayan Linux v1.0 Beta 1
+          Part By Part Edition
+
+          These files are pieces of rayan-linux.img.
+
+          Download EVERY part before rebuilding the image.
+          Keep all parts in the same directory.
+
+          Rebuild on Linux:
+
+          cat rayan-linux.img.part-* > rayan-linux.img
+
+          Rebuild on Windows PowerShell:
+
+          $parts = Get-ChildItem rayan-linux.img.part-* |
+              Sort-Object Name
+
+          $output = [System.IO.File]::Create("rayan-linux.img")
+
+          try {
+              foreach ($part in $parts) {
+                  $input = [System.IO.File]::OpenRead($part.FullName)
+                  try {
+                      $input.CopyTo($output)
+                  }
+                  finally {
+                      $input.Dispose()
+                  }
+              }
+          }
+          finally {
+              $output.Dispose()
+          }
+
+          Verify the result using SHA256SUMS.
+          EOF
+
+          cd release-parts
+          sha256sum rayan-linux.img.part-* > SHA256SUMS
+
+          echo "Parts created:"
+          ls -lh
+
+      - name: Create new tag pointing to original release commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          ORIGINAL_TAG="v1.0-beta1"
+          NEW_TAG="v1.0-beta1-part-by-part"
+
+          git fetch origin \
+            "refs/tags/${ORIGINAL_TAG}:refs/tags/${ORIGINAL_TAG}"
+
+          if git ls-remote --exit-code --tags origin \
+              "refs/tags/${NEW_TAG}" >/dev/null 2>&1; then
+            echo "ERROR: $NEW_TAG already exists."
+            exit 1
+          fi
+
+          ORIGINAL_COMMIT="$(git rev-list -n 1 "$ORIGINAL_TAG")"
+
+          echo "Original commit: $ORIGINAL_COMMIT"
+
+          git tag "$NEW_TAG" "$ORIGINAL_COMMIT"
+          git push origin "refs/tags/${NEW_TAG}"
+
+      - name: Create separate prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          gh release create v1.0-beta1-part-by-part \
+            release-parts/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Rayan Linux v1.0 Beta 1 - Part By Part" \
+            --prerelease \
+            --notes "Rayan Linux v1.0 Beta 1, distributed in 95 MiB parts.
+
+          This release points to the same source commit as v1.0-beta1.
+
+          Download every rayan-linux.img.part-* file and follow README.txt to rebuild the disk image.
+
+          SHA256SUMS is provided for verification."
+
+      - name: Upload combined parts as Actions artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rayan-linux-part-by-part
+          path: release-parts/
+          if-no-files-found: error
+          retention-days: 90
