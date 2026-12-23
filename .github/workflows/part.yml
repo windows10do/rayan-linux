@@ -18,17 +18,9 @@ jobs:
     timeout-minutes: 60
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
+      # No actions/checkout: GitHub API handles tag operations.
 
-      - name: Set up tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y jq
-
-      - name: Download artifacts from repository workflows
+      - name: Download artifacts from all repository workflows
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
@@ -57,7 +49,7 @@ jobs:
               --repo "$GITHUB_REPOSITORY" \
               --name "$artifact_name" \
               --dir "$destination" || {
-                echo "Warning: could not download artifact $artifact_id"
+                echo "Warning: failed to download $artifact_name"
               }
           done < artifact-list.txt
 
@@ -79,14 +71,14 @@ jobs:
           fi
 
           if [ "${#images[@]}" -gt 1 ]; then
-            echo "ERROR: Multiple rayan-linux.img files were found."
+            echo "ERROR: Multiple rayan-linux.img files found:"
             printf '%s\n' "${images[@]}"
             exit 1
           fi
 
           IMAGE="${images[0]}"
 
-          echo "Found image: $IMAGE"
+          echo "Found: $IMAGE"
           ls -lh "$IMAGE"
 
           split \
@@ -100,17 +92,12 @@ jobs:
           Rayan Linux v1.0 Beta 1
           Part By Part Edition
 
-          These files are pieces of rayan-linux.img.
+          Download EVERY part and place them in the same directory.
 
-          Download EVERY part before rebuilding the image.
-          Keep all parts in the same directory.
-
-          Rebuild on Linux:
-
+          LINUX:
           cat rayan-linux.img.part-* > rayan-linux.img
 
-          Rebuild on Windows PowerShell:
-
+          WINDOWS POWERSHELL:
           $parts = Get-ChildItem rayan-linux.img.part-* |
               Sort-Object Name
 
@@ -131,16 +118,17 @@ jobs:
               $output.Dispose()
           }
 
-          Verify the result using SHA256SUMS.
+          Verify the rebuilt image using SHA256SUMS.
           EOF
 
           cd release-parts
           sha256sum rayan-linux.img.part-* > SHA256SUMS
 
-          echo "Parts created:"
+          echo "Generated parts:"
           ls -lh
 
-      - name: Create new tag pointing to original release commit
+      - name: Resolve original release commit
+        id: commit
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
@@ -148,43 +136,60 @@ jobs:
           set -euo pipefail
 
           ORIGINAL_TAG="v1.0-beta1"
-          NEW_TAG="v1.0-beta1-part-by-part"
 
-          git fetch origin \
-            "refs/tags/${ORIGINAL_TAG}:refs/tags/${ORIGINAL_TAG}"
+          COMMIT_SHA="$(
+            gh api \
+              "repos/${GITHUB_REPOSITORY}/commits/${ORIGINAL_TAG}" \
+              --jq '.sha'
+          )"
 
-          if git ls-remote --exit-code --tags origin \
-              "refs/tags/${NEW_TAG}" >/dev/null 2>&1; then
-            echo "ERROR: $NEW_TAG already exists."
-            exit 1
-          fi
+          echo "Original release commit: $COMMIT_SHA"
+          echo "sha=$COMMIT_SHA" >> "$GITHUB_OUTPUT"
 
-          ORIGINAL_COMMIT="$(git rev-list -n 1 "$ORIGINAL_TAG")"
-
-          echo "Original commit: $ORIGINAL_COMMIT"
-
-          git tag "$NEW_TAG" "$ORIGINAL_COMMIT"
-          git push origin "refs/tags/${NEW_TAG}"
-
-      - name: Create separate prerelease
+      - name: Create separate Part By Part prerelease
         env:
           GH_TOKEN: ${{ github.token }}
+          COMMIT_SHA: ${{ steps.commit.outputs.sha }}
         shell: bash
         run: |
           set -euo pipefail
 
-          gh release create v1.0-beta1-part-by-part \
+          NEW_TAG="v1.0-beta1-part-by-part"
+
+          # If the tag already exists, verify that it points
+          # to the same commit as the original release.
+          if EXISTING_SHA="$(
+            gh api \
+              "repos/${GITHUB_REPOSITORY}/commits/${NEW_TAG}" \
+              --jq '.sha' 2>/dev/null
+          )"; then
+            if [ "$EXISTING_SHA" != "$COMMIT_SHA" ]; then
+              echo "ERROR: Existing tag points to another commit."
+              exit 1
+            fi
+            echo "Existing tag points to the correct commit."
+          fi
+
+          # Do not overwrite an existing release.
+          if gh release view "$NEW_TAG" \
+              --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "ERROR: Release $NEW_TAG already exists."
+            exit 1
+          fi
+
+          gh release create "$NEW_TAG" \
             release-parts/* \
             --repo "$GITHUB_REPOSITORY" \
+            --target "$COMMIT_SHA" \
             --title "Rayan Linux v1.0 Beta 1 - Part By Part" \
             --prerelease \
-            --notes "Rayan Linux v1.0 Beta 1, distributed in 95 MiB parts.
+            --notes "Rayan Linux v1.0 Beta 1 - Part By Part Edition.
 
-          This release points to the same source commit as v1.0-beta1.
+          This release uses the same source commit as v1.0-beta1.
 
-          Download every rayan-linux.img.part-* file and follow README.txt to rebuild the disk image.
+          Download every rayan-linux.img.part-* file and follow README.txt to reconstruct the disk image.
 
-          SHA256SUMS is provided for verification."
+          SHA256SUMS contains checksums for the individual parts."
 
       - name: Upload combined parts as Actions artifact
         uses: actions/upload-artifact@v4
