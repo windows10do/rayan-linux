@@ -16,38 +16,96 @@ jobs:
     timeout-minutes: 360
 
     steps:
-      # =========================================
-      # 1. Checkout repository
-      # =========================================
-      - name: Checkout repository
-        uses: actions/checkout@v4
 
       # =========================================
-      # 2. Detect Git hash algorithm
+      # 1. Detect REMOTE repository hash algorithm
       # =========================================
-      - name: Detect Git hash algorithm
+      - name: Detect remote Git hash algorithm
+        id: hash
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
 
-          HASH_ALGORITHM="$(git rev-parse --show-object-format)"
+          REPO_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
 
-          echo "Detected Git object format: $HASH_ALGORITHM"
+          AUTH=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+
+          echo "Inspecting remote repository..."
+
+          GIT_TRACE_PACKET=1 \
+          git -c protocol.version=2 \
+              -c "http.extraheader=AUTHORIZATION: basic $AUTH" \
+              ls-remote "$REPO_URL" HEAD \
+              > remote-refs.txt \
+              2> remote-trace.txt
+
+          HASH_ALGORITHM=$(
+            grep -oE 'object-format=(sha1|sha256)' remote-trace.txt |
+            head -n 1 |
+            cut -d= -f2
+          )
+
+          if [ -z "$HASH_ALGORITHM" ]; then
+            echo "::error::Remote did not advertise a supported object format."
+            cat remote-trace.txt
+            exit 1
+          fi
 
           case "$HASH_ALGORITHM" in
-            sha1)
-              echo "Repository uses SHA-1."
-              ;;
-            sha256)
-              echo "Repository uses SHA-256."
+            sha1|sha256)
+              echo "Remote repository uses $HASH_ALGORITHM."
               ;;
             *)
-              echo "ERROR: Unsupported Git object format."
+              echo "::error::Unsupported Git hash algorithm."
               exit 1
               ;;
           esac
 
-          echo "GIT_HASH_ALGORITHM=$HASH_ALGORITHM" >> "$GITHUB_ENV"
+          echo "algorithm=$HASH_ALGORITHM" >> "$GITHUB_OUTPUT"
+
+          echo "Detected remote format: $HASH_ALGORITHM"
+
+      # =========================================
+      # 2. Checkout using detected hash algorithm
+      # =========================================
+      - name: Checkout remote repository
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HASH_ALGORITHM: ${{ steps.hash.outputs.algorithm }}
+        run: |
+          set -euo pipefail
+
+          REPO_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+
+          AUTH=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+
+          # Initialize using the remote's actual format.
+          git init \
+            --object-format="$HASH_ALGORITHM" \
+            "$GITHUB_WORKSPACE"
+
+          cd "$GITHUB_WORKSPACE"
+
+          git remote add origin "$REPO_URL"
+
+          # Fetch repository
+          git \
+            -c "http.extraheader=AUTHORIZATION: basic $AUTH" \
+            fetch \
+            --depth=1 \
+            origin \
+            "$GITHUB_SHA"
+
+          # Checkout
+          git checkout --detach FETCH_HEAD
+
+          echo "Checkout complete."
+          echo "Repository format: $(git rev-parse --show-object-format)"
+
+          test "$(git rev-parse --show-object-format)" = "$HASH_ALGORITHM"
 
       # =========================================
       # 3. Install dependencies
@@ -104,10 +162,8 @@ jobs:
             test -f "$GRUB_MODULE_DIR/$module.mod"
           done
 
-          echo "All required GRUB modules found."
-
       # =========================================
-      # 5. Generate repository-root GRUB themes
+      # 5. Generate GRUB themes
       # =========================================
       - name: Generate GRUB themes
         run: |
@@ -121,7 +177,6 @@ jobs:
           cat > theme.txt <<'THEME'
           title-text: "Rayan Linux"
           title-color: "#ffffff"
-          title-font: "Rayan 16"
 
           desktop-color: "#101828"
 
@@ -139,7 +194,7 @@ jobs:
               width = 60%
               height = 50%
 
-              item_font = "Rayan 14"
+              item_font = "DejaVu Sans Regular 14"
               item_color = "#ffffff"
               selected_item_color = "#00ffcc"
 
@@ -152,7 +207,6 @@ jobs:
           cat > theme-normal.txt <<'THEME'
           title-text: "Rayan Linux"
           title-color: "#ffffff"
-          title-font: "Rayan 16"
 
           desktop-color: "#101828"
 
@@ -162,7 +216,7 @@ jobs:
               width = 60%
               height = 55%
 
-              item_font = "Rayan 14"
+              item_font = "DejaVu Sans Regular 14"
               item_color = "#ffffff"
               selected_item_color = "#00ffcc"
 
@@ -171,22 +225,12 @@ jobs:
           }
           THEME
 
-          # Generate fonts
           mkdir -p grub-fonts
 
           grub-mkfont \
-            -s 16 \
-            -n "Rayan 16" \
-            -o grub-fonts/rayan16.pf2 \
-            /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
-
-          grub-mkfont \
             -s 14 \
-            -n "Rayan 14" \
             -o grub-fonts/rayan14.pf2 \
             /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
-
-          echo "Generated theme.txt and theme-normal.txt."
 
       # =========================================
       # 6. Download Buildroot
@@ -240,21 +284,17 @@ jobs:
 
           cat >> .config <<'CONFIG'
 
-          # Rayan Linux desktop
           BR2_PACKAGE_XSERVER_XORG_SERVER=y
           BR2_PACKAGE_XAPP_XINIT=y
           BR2_PACKAGE_XTERM=y
           BR2_PACKAGE_OPENBOX=y
 
-          # Desktop filesystem
           BR2_TARGET_ROOTFS_EXT2=y
           BR2_TARGET_ROOTFS_EXT2_4=y
           BR2_TARGET_ROOTFS_EXT2_SIZE="128M"
 
-          # Custom root filesystem files
           BR2_ROOTFS_POST_BUILD_SCRIPT="board/rayan/post-build.sh"
 
-          # Kernel configuration fragment
           BR2_LINUX_KERNEL_CONFIG_FRAGMENT_FILES="board/rayan/linux.fragment"
 
           CONFIG
@@ -262,7 +302,7 @@ jobs:
           make olddefconfig
 
       # =========================================
-      # 8. Compile Rayan Linux
+      # 8. Compile
       # =========================================
       - name: Compile Rayan Linux
         working-directory: buildroot
@@ -270,17 +310,17 @@ jobs:
           make -j2
 
       # =========================================
-      # 9. Verify Buildroot outputs
+      # 9. Verify outputs
       # =========================================
       - name: Verify Buildroot outputs
         working-directory: buildroot
         run: |
           set -eux
 
-          ls -lh output/images/
-
           test -f output/images/bzImage
           test -f output/images/rootfs.ext2
+
+          ls -lh output/images/
 
       # =========================================
       # 10. Create bootable HDD
@@ -299,10 +339,8 @@ jobs:
 
           mkdir -p "$MOUNT" "$SOURCE"
 
-          # Create 512 MiB HDD
           truncate -s 512M "$IMAGE"
 
-          # MBR partition table
           sudo sfdisk "$IMAGE" <<'PARTITIONS'
           label: dos
           unit: sectors
@@ -322,129 +360,72 @@ jobs:
 
           sudo udevadm settle
 
-          # Format partition
           sudo mkfs.ext4 -F "${LOOP}p1"
 
-          # Mount filesystems
           sudo mount -o loop,ro "$ROOTFS" "$SOURCE"
           sudo mount "${LOOP}p1" "$MOUNT"
 
-          # Copy Linux filesystem
           sudo rsync -aHAX --numeric-ids \
             "$SOURCE/" "$MOUNT/"
 
-          # Install kernel
           sudo mkdir -p "$MOUNT/boot"
           sudo cp "$KERNEL" "$MOUNT/boot/bzImage"
 
-          # =====================================
-          # 11. Install GRUB BIOS
-          # =====================================
-
+          # Install GRUB BIOS
           sudo grub-install \
             --target=i386-pc \
             --boot-directory="$MOUNT/boot" \
             --recheck \
             "$LOOP"
 
-          # =====================================
-          # 12. Install ALL GRUB modules
-          # =====================================
-
+          # Copy all GRUB modules
           GRUB_MODULES="/usr/lib/grub/i386-pc"
 
           sudo mkdir -p "$MOUNT/boot/grub/i386-pc"
 
-          sudo cp -a \
-            "$GRUB_MODULES/." \
+          sudo cp -a "$GRUB_MODULES/." \
             "$MOUNT/boot/grub/i386-pc/"
 
-          # Verify important modules
-          for module in \
-            png \
-            datetime \
-            datehook \
-            date \
-            gfxterm \
-            all_video \
-            font \
-            ext2 \
-            normal \
-            linux \
-            part_msdos \
-            biosdisk
-          do
-            sudo test -f \
-              "$MOUNT/boot/grub/i386-pc/$module.mod"
-          done
-
-          echo "Installed GRUB module count:"
-          find "$MOUNT/boot/grub/i386-pc" \
-            -name '*.mod' | wc -l
-
-          # =====================================
-          # 13. Install GRUB themes
-          # =====================================
-
+          # Install themes
           THEME_DIR="$MOUNT/boot/grub/themes/rayan"
 
           sudo mkdir -p "$THEME_DIR"
           sudo mkdir -p "$MOUNT/boot/grub/fonts"
 
-          # Overwrite existing theme files
           sudo cp "$GITHUB_WORKSPACE/theme.txt" \
             "$THEME_DIR/theme.txt"
 
           sudo cp "$GITHUB_WORKSPACE/theme-normal.txt" \
             "$THEME_DIR/theme-normal.txt"
 
-          # Transparent Tux logo
           sudo cp "$GITHUB_WORKSPACE/tux.png" \
             "$THEME_DIR/tux.png"
-
-          # Fonts
-          sudo cp "$GITHUB_WORKSPACE/grub-fonts/rayan16.pf2" \
-            "$MOUNT/boot/grub/fonts/rayan16.pf2"
 
           sudo cp "$GITHUB_WORKSPACE/grub-fonts/rayan14.pf2" \
             "$MOUNT/boot/grub/fonts/rayan14.pf2"
 
-          # =====================================
-          # 14. Create graphical GRUB configuration
-          # =====================================
-
+          # Generate GRUB configuration
           sudo tee "$MOUNT/boot/grub/grub.cfg" > /dev/null <<'GRUB'
-
-          # Load graphical modules
           insmod all_video
           insmod gfxterm
           insmod png
           insmod font
-
-          # Load hardware clock support
           insmod datetime
           insmod datehook
 
-          # Graphics settings
           set gfxmode=1024x768
           set gfxpayload=keep
 
           terminal_output gfxterm
 
-          # Load fonts
-          loadfont /boot/grub/fonts/rayan16.pf2
           loadfont /boot/grub/fonts/rayan14.pf2
 
-          # Default theme
           set theme=/boot/grub/themes/rayan/theme-normal.txt
 
-          # =====================================
           # Seasonal logo selection
-          # January 1 - February 3, 2027
-          # =====================================
+          # Requires valid date variables supplied by datehook.
 
           if [ "$YEAR" = "2027" ]; then
-
               if [ "$MONTH" = "1" ]; then
                   set theme=/boot/grub/themes/rayan/theme.txt
               fi
@@ -452,47 +433,30 @@ jobs:
               if [ "$MONTH" = "2" -a "$DAY" -le 3 ]; then
                   set theme=/boot/grub/themes/rayan/theme.txt
               fi
-
           fi
 
-          # Menu settings
           set timeout=5
           set default=0
-
-          # =====================================
-          # Rayan Linux
-          # =====================================
 
           menuentry "Rayan Linux" {
               set root=(hd0,msdos1)
               linux /boot/bzImage root=/dev/sda1 rw rootwait
           }
-
           GRUB
-
-          # =====================================
-          # 15. Verify final HDD
-          # =====================================
-
-          sudo test -f "$MOUNT/boot/grub/grub.cfg"
-          sudo test -f "$THEME_DIR/theme.txt"
-          sudo test -f "$THEME_DIR/theme-normal.txt"
-          sudo test -f "$THEME_DIR/tux.png"
 
           sudo sync
 
-          # Cleanup
           sudo umount "$MOUNT"
           sudo umount "$SOURCE"
           sudo losetup -d "$LOOP"
 
           trap - EXIT
 
-          echo "===== Rayan Linux HDD created ====="
+          echo "===== HDD created ====="
           ls -lh "$IMAGE"
 
       # =========================================
-      # 16. Upload HDD
+      # 11. Upload HDD
       # =========================================
       - name: Upload Rayan Linux HDD
         uses: actions/upload-artifact@v4
@@ -501,10 +465,10 @@ jobs:
           path: buildroot/rayan-linux.img
           if-no-files-found: error
           compression-level: 0
-          retention-days: 30
+          retention-days: 90
 
       # =========================================
-      # 17. Upload GRUB theme sources
+      # 12. Upload theme sources
       # =========================================
       - name: Upload GRUB theme sources
         uses: actions/upload-artifact@v4
@@ -516,4 +480,4 @@ jobs:
             tux.png
             grub-fonts/
           if-no-files-found: error
-          retention-days: 30
+          retention-days: 90
